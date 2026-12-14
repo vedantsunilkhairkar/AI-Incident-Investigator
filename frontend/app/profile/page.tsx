@@ -109,10 +109,24 @@ export default function ProfilePage() {
           </Link>
 
           <Link
+            href="/upload"
+            className="block rounded-xl px-4 py-3 text-slate-400 transition hover:bg-white/5 hover:text-white"
+          >
+            Upload Logs
+          </Link>
+
+          <Link
             href="/history"
             className="block rounded-xl px-4 py-3 text-slate-400 transition hover:bg-white/5 hover:text-white"
           >
             Investigation History
+          </Link>
+
+          <Link
+            href="/audit-logs"
+            className="block rounded-xl px-4 py-3 text-slate-400 transition hover:bg-white/5 hover:text-white"
+          >
+            Audit Logs
           </Link>
 
           <Link

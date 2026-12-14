@@ -1,7 +1,12 @@
 import json
 import logging
+import os
+import re
+import secrets
+import time
+from collections import defaultdict
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, UploadFile, File, Form
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.orm import Session
 
@@ -17,6 +22,7 @@ from app.schemas.incident import (
     AgentChatResponse,
     CommandExecuteRequest,
     CommandExecuteResponse,
+    LogUploadResponse,
 )
 from app.services.ai_service import investigate_incident
 from app.services.agent_service import (
@@ -34,6 +40,9 @@ from app.services.ml_service import (
     find_similar_incidents,
     predict_category,
 )
+from app.services.redactor import redact_sensitive_data
+from app.services.log_parser import parse_log_content
+from app.services.audit_service import log_audit_event, get_client_ip
 
 logger = logging.getLogger(__name__)
 
@@ -175,6 +184,21 @@ def create_incident(
 
         db.commit()
 
+        log_audit_event(
+            db=db,
+            action="incident_created",
+            user_id=current_user,
+            entity_type="incident",
+            entity_id=str(new_incident.id),
+            metadata={
+                "application": new_incident.application,
+                "severity": new_incident.severity,
+                "source": "manual",
+                "category": new_incident.incident_category,
+            },
+            company_id=new_incident.company_id,
+        )
+
         return new_incident
 
     except HTTPException:
@@ -298,6 +322,16 @@ def update_incident_status(
     db.commit()
     db.refresh(incident)
 
+    log_audit_event(
+        db=db,
+        action="incident_status_changed",
+        user_id=current_user,
+        entity_type="incident",
+        entity_id=str(incident.id),
+        metadata={"old_status": old_status, "new_status": data.status},
+        company_id=incident.company_id,
+    )
+
     return incident
 
 
@@ -335,6 +369,16 @@ def investigate(
 
     db.commit()
     db.refresh(incident)
+
+    log_audit_event(
+        db=db,
+        action="investigation_started",
+        user_id=current_user,
+        entity_type="incident",
+        entity_id=str(incident.id),
+        metadata={"application": incident.application, "severity": incident.severity},
+        company_id=incident.company_id,
+    )
 
     # ── ML: Find similar past incidents for RAG ──────────────────────────
     similar = []
@@ -450,6 +494,20 @@ def investigate(
 
     db.commit()
     db.refresh(incident)
+
+    log_audit_event(
+        db=db,
+        action="investigation_completed",
+        user_id=current_user,
+        entity_type="incident",
+        entity_id=str(incident.id),
+        metadata={
+            "root_cause": result["root_cause"][:200] if result.get("root_cause") else None,
+            "severity": result.get("severity"),
+            "rag_matches": len(similar),
+        },
+        company_id=incident.company_id,
+    )
 
     return result
 
@@ -682,4 +740,388 @@ def execute_agent_command(
         exit_code=res["exit_code"],
         duration_ms=res["duration_ms"],
         risk_level=res["risk_level"],
+    )
+
+
+# ─── UPLOAD LOGS & AUTO-INVESTIGATE ──────────────────────────────────────────
+
+# Simple in-memory rate limiter: max 15 uploads per minute per user/IP
+UPLOAD_RATE_LIMIT = int(os.getenv("UPLOAD_RATE_LIMIT_PER_MIN", "15"))
+_upload_history: dict[str, list[float]] = defaultdict(list)
+
+MAX_UPLOAD_SIZE_BYTES = int(os.getenv("MAX_UPLOAD_SIZE_MB", "5")) * 1024 * 1024
+ALLOWED_EXTENSIONS = {".log", ".txt", ".json", ".csv"}
+
+
+def check_upload_rate_limit(key: str):
+    now = time.time()
+    cutoff = now - 60.0
+    history = [t for t in _upload_history[key] if t > cutoff]
+    if len(history) >= UPLOAD_RATE_LIMIT:
+        _upload_history[key] = history
+        return False
+    history.append(now)
+    _upload_history[key] = history
+    return True
+
+
+@router.post("/incidents/upload", response_model=LogUploadResponse)
+@router.post("/api/incidents/upload", response_model=LogUploadResponse)
+async def upload_log_and_investigate(
+    request: Request,
+    file: UploadFile = File(...),
+    environment: str = Form("Production"),
+    devops_tool: str | None = Form(None),
+    service_or_cluster: str | None = Form(None),
+    db: Session = Depends(get_db),
+    current_user: str = Depends(get_current_user),
+):
+    client_ip = get_client_ip(request)
+    rate_key = f"{current_user}:{client_ip}"
+
+    # 1. Rate limiting check
+    if not check_upload_rate_limit(rate_key):
+        log_audit_event(
+            db,
+            action="file_rejected",
+            user_id=current_user,
+            entity_type="file_upload",
+            metadata={"reason": "Rate limit exceeded", "filename": file.filename},
+            ip_address=client_ip,
+        )
+        raise HTTPException(
+            status_code=429,
+            detail="Rate limit exceeded for file uploads. Please wait a minute before uploading again.",
+        )
+
+    # 2. Filename and extension check
+    orig_filename = file.filename or "unknown.log"
+    # Clean filename to prevent path traversal
+    safe_base = os.path.basename(orig_filename)
+    name_ext = os.path.splitext(safe_base)[1].lower()
+
+    if name_ext not in ALLOWED_EXTENSIONS:
+        log_audit_event(
+            db,
+            action="file_rejected",
+            user_id=current_user,
+            entity_type="file_upload",
+            metadata={"reason": "Unsupported file extension", "filename": safe_base, "extension": name_ext},
+            ip_address=client_ip,
+        )
+        raise HTTPException(
+            status_code=415,
+            detail=f"Unsupported file type '{name_ext}'. Allowed types: {', '.join(sorted(ALLOWED_EXTENSIONS))}",
+        )
+
+    # 3. Read content & validate file size
+    raw_bytes = await file.read()
+    if len(raw_bytes) > MAX_UPLOAD_SIZE_BYTES:
+        log_audit_event(
+            db,
+            action="file_rejected",
+            user_id=current_user,
+            entity_type="file_upload",
+            metadata={"reason": "File size exceeds limit", "filename": safe_base, "size_bytes": len(raw_bytes)},
+            ip_address=client_ip,
+        )
+        raise HTTPException(
+            status_code=413,
+            detail=f"File too large. Maximum allowed size is {MAX_UPLOAD_SIZE_BYTES // (1024 * 1024)} MB.",
+        )
+
+    # Check for empty file
+    if len(raw_bytes) == 0:
+        log_audit_event(
+            db,
+            action="file_rejected",
+            user_id=current_user,
+            entity_type="file_upload",
+            metadata={"reason": "Empty file", "filename": safe_base},
+            ip_address=client_ip,
+        )
+        raise HTTPException(
+            status_code=400,
+            detail="Uploaded file is empty.",
+        )
+
+    # 4. Content Inspection: Reject binary content (e.g. null bytes or un-decodable text)
+    if b"\x00" in raw_bytes:
+        log_audit_event(
+            db,
+            action="file_rejected",
+            user_id=current_user,
+            entity_type="file_upload",
+            metadata={"reason": "Binary content detected (null bytes)", "filename": safe_base},
+            ip_address=client_ip,
+        )
+        raise HTTPException(
+            status_code=400,
+            detail="Binary content detected. Only text log files (.log, .txt, .json, .csv) are supported.",
+        )
+
+    # Decode text safely
+    try:
+        raw_text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        try:
+            raw_text = raw_bytes.decode("latin-1")
+        except Exception:
+            log_audit_event(
+                db,
+                action="file_rejected",
+                user_id=current_user,
+                entity_type="file_upload",
+                metadata={"reason": "Invalid text encoding", "filename": safe_base},
+                ip_address=client_ip,
+            )
+            raise HTTPException(
+                status_code=400,
+                detail="File contains invalid text encoding. Please upload UTF-8 encoded text logs.",
+            )
+
+    # 5. Save uploaded file to secure uploads directory with random name
+    uploads_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "uploads")
+    os.makedirs(uploads_dir, exist_ok=True)
+    random_filename = f"{secrets.token_hex(16)}{name_ext}"
+    saved_path = os.path.join(uploads_dir, random_filename)
+    try:
+        with open(saved_path, "wb") as f:
+            f.write(raw_bytes)
+    except Exception as save_err:
+        logger.warning("Could not persist file to disk: %s", save_err)
+
+    # 6. SENSITIVE DATA REDACTION LAYER (Strictly BEFORE AI or DB excerpt logging)
+    redacted_text, redaction_summary = redact_sensitive_data(raw_text)
+
+    # 7. PARSE LOG CONTENT
+    try:
+        parsed = parse_log_content(redacted_text, filename=safe_base)
+    except Exception as parse_err:
+        logger.exception("Failed to parse log content: %s", parse_err)
+        parsed = {
+            "application": safe_base.split(".")[0],
+            "detected_error": "Unknown log parsing error",
+            "suggested_severity": "High",
+            "log_excerpt": redacted_text[:3000],
+            "affected_component": "Unknown",
+            "timestamps": [],
+        }
+
+    # 8. BUILD INCIDENT OBJECT
+    app_name = parsed.get("application") or safe_base.split(".")[0] or "unknown-service"
+    detected_err = parsed.get("detected_error") or "Log Analysis: Multiple anomalies detected"
+    sev = parsed.get("suggested_severity") or "High"
+    excerpt = parsed.get("log_excerpt") or redacted_text[:3000]
+    description = (
+        f"Auto-generated incident from uploaded log file '{safe_base}'.\n\n"
+        f"Detected Component: {parsed.get('affected_component', 'N/A')}\n"
+        f"Timestamps: {', '.join(parsed.get('timestamps', [])[:3]) or 'N/A'}\n\n"
+        f"Log Excerpt:\n{excerpt}"
+    )
+
+    detected_tool = devops_tool or parsed.get("devops_tool")
+    if not detected_tool:
+        # Heuristic detection from filename / error
+        low = (safe_base + " " + detected_err).lower()
+        if "k8s" in low or "kube" in low or "pod" in low or "oom" in low:
+            detected_tool = "Kubernetes"
+        elif "docker" in low or "container" in low:
+            detected_tool = "Docker"
+        elif "terraform" in low or "tf" in low:
+            detected_tool = "Terraform"
+        elif "github" in low or "ci" in low or "action" in low:
+            detected_tool = "GitHub Actions"
+        elif "db" in low or "postgres" in low or "mysql" in low:
+            detected_tool = "Database"
+        else:
+            detected_tool = "Docker"
+
+    new_incident = models.Incident(
+        application=app_name,
+        error=detected_err,
+        severity=sev,
+        description=description,
+        status="Investigating",
+        devops_tool=detected_tool,
+        environment=environment or "Production",
+        service_or_cluster=service_or_cluster or parsed.get("affected_component"),
+        source="file_upload",
+        uploaded_by=current_user,
+        original_filename=safe_base,
+        redaction_summary=json.dumps(redaction_summary),
+    )
+
+    db.add(new_incident)
+    db.commit()
+    db.refresh(new_incident)
+
+    # 9. Audit event: File uploaded & Incident created
+    log_audit_event(
+        db,
+        action="file_uploaded",
+        user_id=current_user,
+        entity_type="file_upload",
+        entity_id=str(new_incident.id),
+        metadata={
+            "filename": safe_base,
+            "size_bytes": len(raw_bytes),
+            "redaction_summary": redaction_summary,
+            "extension": name_ext,
+        },
+        ip_address=client_ip,
+    )
+
+    log_audit_event(
+        db,
+        action="incident_created_from_upload",
+        user_id=current_user,
+        entity_type="incident",
+        entity_id=str(new_incident.id),
+        metadata={
+            "application": app_name,
+            "severity": sev,
+            "filename": safe_base,
+        },
+        ip_address=client_ip,
+    )
+
+    add_history(
+        db,
+        new_incident.id,
+        "Incident Created From Log Upload",
+        f"Incident #{new_incident.id} auto-created from log file '{safe_base}' by {current_user}.",
+    )
+    db.commit()
+
+    # 10. ML Embedding & Categorization
+    try:
+        embed_text = f"{new_incident.application} {new_incident.error} {new_incident.description}"
+        vec = generate_embedding(embed_text)
+        if vec:
+            new_incident.embedding = json.dumps(vec)
+        new_incident.incident_category = predict_category(
+            new_incident.error,
+            new_incident.description,
+        )
+        db.commit()
+    except Exception as ml_err:
+        logger.warning("ML embedding generation failed for uploaded incident %s: %s", new_incident.id, ml_err)
+
+    # 11. RUN AI INVESTIGATION PIPELINE (Using REDACTED data only)
+    similar = []
+    try:
+        if new_incident.embedding:
+            current_vec = json.loads(new_incident.embedding)
+            similar = find_similar_incidents(db, current_vec, exclude_id=new_incident.id)
+            if similar:
+                new_incident.similar_incident_ids = json.dumps([s["id"] for s in similar])
+                db.commit()
+    except Exception as sim_err:
+        logger.warning("Similar incident retrieval failed: %s", sim_err)
+
+    log_audit_event(
+        db,
+        action="investigation_started",
+        user_id=current_user,
+        entity_type="incident",
+        entity_id=str(new_incident.id),
+        metadata={"source": "file_upload"},
+        ip_address=client_ip,
+    )
+
+    try:
+        inv_result = investigate_incident(
+            application=new_incident.application,
+            error_message=new_incident.error,
+            description=new_incident.description,
+            severity=new_incident.severity,
+            devops_tool=new_incident.devops_tool,
+            environment=new_incident.environment,
+            service_or_cluster=new_incident.service_or_cluster,
+            similar_incidents=similar if similar else None,
+        )
+    except Exception as inv_err:
+        logger.exception("AI investigation failed for uploaded incident %s: %s", new_incident.id, inv_err)
+        inv_result = {
+            "root_cause": "Pending automated diagnosis — log excerpt captured.",
+            "severity": new_incident.severity,
+            "explanation": "Log file parsed and redacted successfully. Initial triage in progress.",
+            "suggested_solution": "Inspect log traces around the identified error timestamps.",
+            "preventive_action": "Enable detailed structured JSON logging with correlation IDs.",
+            "remediation_commands": "# Review logs\ncat " + safe_base,
+            "runbook": "### Initial Triage Runbook\n1. Review parsed timestamps\n2. Verify affected components",
+        }
+
+    # Autonomous diagnostics & topology
+    thought_steps = run_autonomous_diagnostics(
+        application=new_incident.application,
+        error_message=new_incident.error,
+        description=new_incident.description,
+        devops_tool=new_incident.devops_tool,
+        service_or_cluster=new_incident.service_or_cluster,
+    )
+    architecture_mermaid = generate_architecture_topology(
+        application=new_incident.application,
+        error_message=new_incident.error,
+        devops_tool=new_incident.devops_tool,
+        service_or_cluster=new_incident.service_or_cluster,
+    )
+
+    thought_trace_str = json.dumps(thought_steps)
+    new_incident.agent_thought_trace = thought_trace_str
+    new_incident.architecture_diagram = architecture_mermaid
+    new_incident.root_cause = inv_result.get("root_cause")
+    new_incident.investigation_severity = inv_result.get("severity")
+    new_incident.explanation = inv_result.get("explanation")
+    new_incident.suggested_solution = inv_result.get("suggested_solution")
+    new_incident.preventive_action = inv_result.get("preventive_action")
+    new_incident.ai_remediation_commands = inv_result.get("remediation_commands")
+    new_incident.ai_runbook = inv_result.get("runbook")
+    new_incident.status = "Resolved"
+    db.commit()
+    db.refresh(new_incident)
+
+    add_history(
+        db,
+        new_incident.id,
+        "AI Investigation Completed",
+        f"Autonomous investigation completed from log upload by {current_user}.",
+        root_cause=new_incident.root_cause,
+        investigation_severity=new_incident.investigation_severity,
+        explanation=new_incident.explanation,
+        suggested_solution=new_incident.suggested_solution,
+        preventive_action=new_incident.preventive_action,
+        ai_remediation_commands=new_incident.ai_remediation_commands,
+    )
+    db.commit()
+
+    log_audit_event(
+        db,
+        action="investigation_completed",
+        user_id=current_user,
+        entity_type="incident",
+        entity_id=str(new_incident.id),
+        metadata={
+            "root_cause": new_incident.root_cause,
+            "severity": new_incident.investigation_severity,
+        },
+        ip_address=client_ip,
+    )
+
+    return LogUploadResponse(
+        incident=IncidentResponse.model_validate(new_incident),
+        redaction_summary=redaction_summary,
+        parsed_metadata=parsed,
+        investigation={
+            "root_cause": new_incident.root_cause,
+            "severity": new_incident.investigation_severity,
+            "explanation": new_incident.explanation,
+            "suggested_solution": new_incident.suggested_solution,
+            "preventive_action": new_incident.preventive_action,
+            "remediation_commands": new_incident.ai_remediation_commands,
+            "runbook": new_incident.ai_runbook,
+            "architecture_diagram": new_incident.architecture_diagram,
+            "agent_thought_trace": thought_steps,
+        },
     )

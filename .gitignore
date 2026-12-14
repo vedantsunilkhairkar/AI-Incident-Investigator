@@ -19,6 +19,8 @@ build/
 .mypy_cache/
 htmlcov/
 .coverage
+backend/app/uploads/
+backend/uploads/
 
 # ─── Next.js / Frontend ──────────────────────────────────────────
 frontend/node_modules/

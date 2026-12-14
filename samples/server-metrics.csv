@@ -1,0 +1,5 @@
+timestamp,level,service,ip_address,message
+2026-10-18T10:00:01Z,INFO,ingress-nginx,192.168.1.50,GET /api/v1/health HTTP/1.1 200 OK
+2026-10-18T10:00:15Z,WARN,ingress-nginx,192.168.1.51,Upstream server 10.244.2.14 response latency > 2500ms
+2026-10-18T10:00:22Z,ERROR,ingress-nginx,192.168.1.52,502 Bad Gateway: Upstream SSL handshake failed while SSL handshaking to upstream
+2026-10-18T10:00:25Z,FATAL,ingress-nginx,192.168.1.53,Worker thread core dump: Out of memory buffer allocation

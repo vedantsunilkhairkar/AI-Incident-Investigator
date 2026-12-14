@@ -1,0 +1,11 @@
+2026-10-18 11:20:01.000 [cloud-sync-daemon] INFO Bootstrapping multi-cloud synchronization daemon
+2026-10-18 11:20:02.100 [cloud-sync-daemon] DEBUG Loaded AWS credentials: aws_access_key_id=AKIAIOSFODNN7EXAMPLE aws_secret_access_key=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+2026-10-18 11:20:03.220 [cloud-sync-daemon] DEBUG GitHub token configured: ghp_992147384729184719284719284719284712
+2026-10-18 11:20:04.550 [cloud-sync-daemon] INFO Connecting to database mongodb+srv://clusteradmin:ClusterP@ssw0rd999@mongodb.prod.internal/records
+2026-10-18 11:20:05.100 [cloud-sync-daemon] INFO Escalation engineer contact: lead-sre@company.com
+2026-10-18 11:20:06.000 [cloud-sync-daemon] ERROR AuthenticationFailed: Invalid certificate for host 10.200.5.12
+-----BEGIN RSA PRIVATE KEY-----
+MIIEowIBAAKCAQEA0Y7fakeKeyBodyWithMultipleLinesOfBase64Characters
+AndSecretCryptographicMaterialThatShouldNeverBeDisclosedToAI1234
+-----END RSA PRIVATE KEY-----
+2026-10-18 11:20:07.000 [cloud-sync-daemon] FATAL Daemon crash due to bad key format

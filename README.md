@@ -14,6 +14,9 @@ An enterprise-grade **Autonomous SRE & DevOps Incident Copilot** built for high-
 ## ⚡ Core Capabilities
 
 - **Autonomous SRE Agent (ReAct OODA Loop)**: Multi-step diagnostic engine (`Telemetry Mining` ➔ `Diagnostic Tool Probe` ➔ `Metrics Correlation` ➔ `Blast-Radius Safety Audit`).
+- **Log File Upload & Auto-Investigation**: Drag-and-drop log files (`.log`, `.txt`, `.json`, `.ndjson`, `.csv`) to automatically extract error traces, application names, and severity levels.
+- **Sensitive Data Redaction Layer (Zero-Leak)**: Strips passwords, JWT/bearer tokens, database URIs with credentials, AWS access keys/secrets, private keys, emails, and IP addresses BEFORE sending logs to Gemini or saving excerpts.
+- **Immutable Security Audit Logging**: Full audit trail tracking user logins, log file uploads/rejections, automated incident creation, investigation lifecycles, and status changes.
 - **Interactive Terminal Sandbox**: Execute diagnostic & remediation CLI commands in an interactive browser terminal with safety guardrails against destructive operations (`rm -rf`, `DROP TABLE`).
 - **Failure Topology Mapping (Generative AI)**: Visual graph showing user ingress, upstream proxies, and the failing microservice highlighted with animated hazard alerts.
 - **RAG-Enhanced Investigation**: Retrieves internal resolved incidents with cosine similarity matching (`gemini-embedding-001`) to ground fixes in past post-mortems.
@@ -148,11 +151,89 @@ npm run dev
 
 ---
 
+## 🔐 Log Upload & Sensitive Data Redaction Pipeline
+
+```
+  [User Uploads .log / .json / .csv]
+                 │
+                 ▼
+      [Multi-Stage File Validation]
+  (Size <= 5MB, MIME, Null-Byte Binary Check)
+                 │
+                 ▼
+  [In-Memory Sensitive Data Redactor]
+  (Private Keys, DB URIs, AWS Keys, JWTs, Passwords)
+                 │
+                 ▼
+       [Modular Log Parser]
+  (Extracts App, Errors, Timestamps, Severity)
+                 │
+                 ▼
+   [Auto-Create Incident Record]
+  (Provenance: source=file_upload, uploaded_by)
+                 │
+                 ▼
+   [Gemini AI SRE Investigation]  <── ONLY Redacted Content
+                 │
+                 ▼
+    [Immutable Audit Log Entry]
+```
+
+### Supported Log Formats
+- **Plain Text (`.log`, `.txt`)**: Multi-line logs with timestamp recognition, service bracket parsing, exception header matching, and stack trace bundling.
+- **JSON / NDJSON (`.json`)**: Single structured JSON events, array of log objects, or line-delimited newline JSON (NDJSON).
+- **CSV Tabular (`.csv`)**: Auto-mapped columns for `timestamp`, `level`, `service`, `message`, and `error`.
+
+### Redacted Secret Types & Placeholders
+| Secret Category | Replacement Placeholder | Example Match |
+|---|---|---|
+| **Database URIs** | `[REDACTED_DATABASE_URL]` | `postgresql://user:pass@host:5432/db` |
+| **Private Keys** | `[REDACTED_PRIVATE_KEY]` | `-----BEGIN RSA PRIVATE KEY-----` |
+| **AWS Access Keys** | `[REDACTED_AWS_ACCESS_KEY]` | `AKIA...` (20-char key ID) |
+| **AWS Secret Keys** | `[REDACTED_AWS_SECRET]` | `aws_secret_access_key=...` (40 chars) |
+| **JWT / Bearer** | `[REDACTED_JWT_TOKEN]` / `[REDACTED_BEARER_TOKEN]` | `eyJhbGci...` or `Bearer <token>` |
+| **API Keys** | `[REDACTED_API_KEY]` | GitHub `ghp_`, OpenAI `sk-`, Stripe `sk_live_` |
+| **Passwords** | `[REDACTED_PASSWORD]` | `password=...`, `db_password: ...` |
+| **Emails** | `[REDACTED_EMAIL]` | `user@enterprise.org` |
+| **IP Addresses** | `[REDACTED_IP]` | IPv4 and IPv6 addresses |
+
+---
+
+## 📡 Key API Endpoints
+
+| Method | Endpoint | Description | Auth Required |
+|---|---|---|---|
+| `POST` | `/incidents/upload` | Multipart upload for `.log`, `.txt`, `.json`, `.csv` with auto-investigation | ✅ Yes |
+| `GET` | `/audit-logs` | Paginated audit trail with filters by action, user, date | ✅ Yes |
+| `POST` | `/incidents` | Manual incident creation | ✅ Yes |
+| `GET` | `/incidents` | List all incidents | ✅ Yes |
+| `GET` | `/incidents/{id}` | Get incident details & diagnosis | ✅ Yes |
+| `POST` | `/incidents/{id}/investigate` | Trigger AI investigation | ✅ Yes |
+| `POST` | `/incidents/{id}/agent/chat` | Chat with SRE Copilot | ✅ Yes |
+| `POST` | `/incidents/{id}/agent/execute` | Run command in SRE Sandbox | ✅ Yes |
+| `POST` | `/auth/login` | Login and obtain JWT token | ❌ No |
+
+---
+
+## ⚙️ Environment Variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `DATABASE_URL` | `postgresql://postgres:...@localhost:5432/...` | PostgreSQL connection string |
+| `GEMINI_API_KEY` | *(Required)* | Google Gemini API key for AI investigation & embeddings |
+| `SECRET_KEY` | *(Required)* | JWT signing secret key |
+| `MAX_UPLOAD_SIZE_MB` | `5` | Maximum log upload file size in megabytes |
+| `UPLOAD_RATE_LIMIT_PER_MIN` | `15` | Max file upload requests allowed per user/IP per minute |
+
+---
+
 ## 🔒 Security & Best Practices
-- Non-root user execution inside Docker containers (`appuser` UID 10001, `nextjs` UID 1001).
-- Healthcheck probes on all containers (`/` and `pg_isready`).
-- Automated multi-stage builds reducing image attack surfaces and sizes by ~80%.
-- Strict JWT authentication with bcrypt hashing.
+- **Edge Redaction**: Sensitive credentials never reach Gemini AI API prompts or application log traces.
+- **Path Traversal Protection**: Filenames sanitized with `os.path.basename` and persisted under cryptographic random hex names.
+- **Rate Limiting**: Sliding window rate-limiting defends the upload endpoint against denial-of-service abuse.
+- **Tenant Isolation Ready**: Future-proof `company_id` nullable columns in database schema.
+- **Audit Immutability**: All security-critical events (uploads, rejections, status changes, auth) tracked with IP provenance.
+- **Container Isolation**: Non-root user execution inside Docker containers (`appuser` UID 10001, `nextjs` UID 1001).
 
 ---
 

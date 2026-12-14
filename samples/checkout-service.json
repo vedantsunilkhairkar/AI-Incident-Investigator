@@ -1,0 +1,26 @@
+[
+  {
+    "timestamp": "2026-10-18T09:30:10.000Z",
+    "level": "INFO",
+    "service": "checkout-service",
+    "message": "Processing batch cart checkouts",
+    "context": {
+      "user_email": "customer-support@retailer.com",
+      "ip": "172.16.4.55"
+    }
+  },
+  {
+    "timestamp": "2026-10-18T09:30:14.220Z",
+    "level": "ERROR",
+    "service": "checkout-service",
+    "message": "PaymentAuthorizationFailed: 401 Unauthorized from payment provider",
+    "authorization": "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwicm9sZSI6ImFkbWluIn0.G3c0v3ryS3cr3tT0k3nXYZ",
+    "stack": "Error: PaymentAuthorizationFailed: Stripe auth token rejected\\n    at GatewayClient.executeCharge (/app/dist/gateway.js:84:19)"
+  },
+  {
+    "timestamp": "2026-10-18T09:30:15.000Z",
+    "level": "CRITICAL",
+    "service": "checkout-service",
+    "message": "CircuitBreakerOpen: Halting payment requests to upstream provider"
+  }
+]

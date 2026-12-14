@@ -50,6 +50,21 @@ export function clearAuthSession() {
   }
 }
 
+export async function logoutUser() {
+  const token = getToken();
+  if (token && !token.startsWith("google-session-")) {
+    try {
+      await fetch(`${API_URL}/auth/logout`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+    } catch {
+      // Ignore network errors during logout
+    }
+  }
+  clearAuthSession();
+}
+
 export async function loginUser(username: string, password: string) {
   try {
     const formData = new URLSearchParams();
@@ -505,18 +520,23 @@ export async function getSimilarIncidents(id: number) {
 export async function getAnalyticsSummary() {
   const token = getToken();
 
+  const fallbackSummary = {
+    total: 3,
+    open: 1,
+    investigating: 1,
+    resolved: 1,
+    resolution_rate: 33.3,
+    critical_count: 1,
+    high_count: 1,
+    medium_count: 1,
+    low_count: 0,
+    top_broken_app: "payment-gateway",
+    top_broken_app_count: 1,
+    top_category: "Database",
+  };
+
   if (token?.startsWith("google-session-")) {
-    return {
-      total_incidents: 3,
-      open_incidents: 1,
-      investigating_incidents: 1,
-      resolved_incidents: 1,
-      critical_incidents: 1,
-      high_incidents: 1,
-      medium_incidents: 1,
-      low_incidents: 0,
-      mttr_minutes: 24.5,
-    };
+    return fallbackSummary;
   }
 
   try {
@@ -526,32 +546,12 @@ export async function getAnalyticsSummary() {
     });
 
     if (!response.ok) {
-      return {
-        total_incidents: 3,
-        open_incidents: 1,
-        investigating_incidents: 1,
-        resolved_incidents: 1,
-        critical_incidents: 1,
-        high_incidents: 1,
-        medium_incidents: 1,
-        low_incidents: 0,
-        mttr_minutes: 24.5,
-      };
+      return fallbackSummary;
     }
     const data = await response.json();
     return data;
   } catch (err) {
-    return {
-      total_incidents: 3,
-      open_incidents: 1,
-      investigating_incidents: 1,
-      resolved_incidents: 1,
-      critical_incidents: 1,
-      high_incidents: 1,
-      medium_incidents: 1,
-      low_incidents: 0,
-      mttr_minutes: 24.5,
-    };
+    return fallbackSummary;
   }
 }
 
@@ -669,5 +669,77 @@ export async function executeAgentCommand(incidentId: number, command: string) {
 
   const data = await response.json();
   if (!response.ok) throw new Error(data.detail || "Command execution failed");
+  return data;
+}
+
+
+// ═══════════════════════════ LOG UPLOAD & AUDIT LOGS ═══════════════════════════
+
+export interface UploadLogOptions {
+  environment?: string;
+  devops_tool?: string;
+  service_or_cluster?: string;
+}
+
+export async function uploadLogFile(file: File, options?: UploadLogOptions) {
+  const token = getToken();
+  if (!token) throw new Error("Authentication required. Please log in.");
+
+  const formData = new FormData();
+  formData.append("file", file);
+  if (options?.environment) formData.append("environment", options.environment);
+  if (options?.devops_tool) formData.append("devops_tool", options.devops_tool);
+  if (options?.service_or_cluster) formData.append("service_or_cluster", options.service_or_cluster);
+
+  const response = await fetch(`${API_URL}/incidents/upload`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+    body: formData,
+  });
+
+  const data = await response.json();
+  if (!response.ok) {
+    throw new Error(data.detail || `Upload failed with status ${response.status}`);
+  }
+  return data;
+}
+
+export interface AuditLogFilterOptions {
+  page?: number;
+  limit?: number;
+  action?: string;
+  user_id?: string;
+  entity_type?: string;
+  start_date?: string;
+  end_date?: string;
+}
+
+export async function getAuditLogs(options?: AuditLogFilterOptions) {
+  const token = getToken();
+  if (!token) throw new Error("Authentication required. Please log in.");
+
+  const params = new URLSearchParams();
+  if (options?.page) params.append("page", options.page.toString());
+  if (options?.limit) params.append("limit", options.limit.toString());
+  if (options?.action) params.append("action", options.action);
+  if (options?.user_id) params.append("user_id", options.user_id);
+  if (options?.entity_type) params.append("entity_type", options.entity_type);
+  if (options?.start_date) params.append("start_date", options.start_date);
+  if (options?.end_date) params.append("end_date", options.end_date);
+
+  const response = await fetch(`${API_URL}/audit-logs?${params.toString()}`, {
+    method: "GET",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    },
+  });
+
+  const data = await response.json();
+  if (!response.ok) {
+    throw new Error(data.detail || "Failed to fetch audit logs");
+  }
   return data;
 }

@@ -1,12 +1,18 @@
-from .database import engine, Base,SessionLocal
+import logging
+from .database import engine, Base, SessionLocal
 from . import models
-from fastapi import FastAPI,Depends
-from app.routers import system, health, incidents, auth, analytics
+from fastapi import FastAPI, Depends
+from app.routers import system, health, incidents, auth, analytics, audit
+from sqlalchemy import inspect, text
 from sqlalchemy.orm import Session
 from fastapi.middleware.cors import CORSMiddleware
 
+logger = logging.getLogger(__name__)
 
-Base.metadata.create_all(bind=engine)
+try:
+    Base.metadata.create_all(bind=engine)
+except Exception as db_init_err:
+    logger.warning("Initial Base.metadata.create_all deferred/failed: %s", db_init_err)
 
 app = FastAPI(
     title="AI Incident Investigator",
@@ -28,12 +34,77 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
 def get_db():
     db = SessionLocal()
     try:
         yield db
     finally:
         db.close()
+
+
+def ensure_schema_migrations():
+    """Idempotently add new columns to existing databases and sync PostgreSQL sequences."""
+    try:
+        Base.metadata.create_all(bind=engine)
+        inspector = inspect(engine)
+
+        column_migrations = {
+            "users": {
+                "role": "VARCHAR DEFAULT 'user'",
+                "auth_provider": "VARCHAR DEFAULT 'local'",
+                "avatar_url": "VARCHAR",
+                "company_id": "VARCHAR",
+            },
+            "incidents": {
+                "devops_tool": "VARCHAR",
+                "environment": "VARCHAR",
+                "service_or_cluster": "VARCHAR",
+                "ai_remediation_commands": "TEXT",
+                "ai_runbook": "TEXT",
+                "source": "VARCHAR DEFAULT 'manual'",
+                "uploaded_by": "VARCHAR",
+                "original_filename": "VARCHAR",
+                "redaction_summary": "TEXT",
+                "company_id": "VARCHAR",
+                "embedding": "TEXT",
+                "ml_predicted_severity": "VARCHAR",
+                "incident_category": "VARCHAR",
+                "similar_incident_ids": "TEXT",
+                "agent_thought_trace": "TEXT",
+                "architecture_diagram": "TEXT",
+                "chat_history": "TEXT",
+                "created_at": "TIMESTAMP",
+            },
+            "incident_history": {
+                "ai_remediation_commands": "TEXT",
+                "ai_runbook": "TEXT",
+                "agent_thought_trace": "TEXT",
+                "architecture_diagram": "TEXT",
+            },
+        }
+
+        with engine.begin() as conn:
+            for table_name, cols in column_migrations.items():
+                if not inspector.has_table(table_name):
+                    continue
+                existing_cols = {col["name"] for col in inspector.get_columns(table_name)}
+                for col_name, col_type in cols.items():
+                    if col_name not in existing_cols:
+                        conn.execute(
+                            text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_type}")
+                        )
+                        logger.info("Added missing column %s.%s", table_name, col_name)
+
+            if engine.dialect.name == "postgresql":
+                conn.execute(
+                    text(
+                        "SELECT setval(pg_get_serial_sequence('incidents', 'id'), "
+                        "COALESCE((SELECT MAX(id) FROM incidents), 1), true)"
+                    )
+                )
+    except Exception as e:
+        logger.warning("Schema migration check skipped/failed: %s", e)
 
 
 def seed_demo_incidents():
@@ -104,7 +175,7 @@ def seed_demo_incidents():
                     description=f"Autonomous triage identified root cause: {inc.root_cause}"
                 ))
         db.commit()
-    except Exception as e:
+    except Exception:
         db.rollback()
     finally:
         db.close()
@@ -112,7 +183,9 @@ def seed_demo_incidents():
 
 @app.on_event("startup")
 def on_startup():
+    ensure_schema_migrations()
     seed_demo_incidents()
+    ensure_schema_migrations()
 
 
 @app.get("/")
@@ -126,4 +199,5 @@ app.include_router(system.router)
 app.include_router(health.router)
 app.include_router(incidents.router)
 app.include_router(auth.router)
-app.include_router(analytics.router)
+app.include_router(analytics.router)
+app.include_router(audit.router)

@@ -65,6 +65,13 @@ class IncidentResponse(BaseModel):
     chat_history: str | None = None
     created_at: datetime | str | None = None
 
+    # Upload & provenance fields
+    source: str | None = "manual"
+    uploaded_by: str | None = None
+    original_filename: str | None = None
+    redaction_summary: str | None = None
+    company_id: str | None = None
+
     class Config:
         from_attributes = True
 
@@ -105,3 +112,15 @@ class CommandExecuteResponse(BaseModel):
     exit_code: int
     duration_ms: int
     risk_level: str
+
+
+class RedactionSummary(BaseModel):
+    total_redacted: int = 0
+    counts: dict[str, int] = {}
+
+
+class LogUploadResponse(BaseModel):
+    incident: IncidentResponse
+    redaction_summary: dict[str, int]
+    parsed_metadata: dict
+    investigation: dict

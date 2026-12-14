@@ -28,6 +28,9 @@ export const config = {
   matcher: [
     "/",
     "/incidents/:path*",
+    "/history/:path*",
+    "/upload/:path*",
+    "/audit-logs/:path*",
     "/profile/:path*",
   ],
 };

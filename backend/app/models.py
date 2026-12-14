@@ -14,6 +14,7 @@ class User(Base):
     role = Column(String, default="user", nullable=False)
     auth_provider = Column(String, default="local", nullable=False) # 'local' or 'google'
     avatar_url = Column(String, nullable=True)
+    company_id = Column(String, nullable=True, index=True) # Future-proofing for tenant isolation
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
 
@@ -39,6 +40,15 @@ class Incident(Base):
     service_or_cluster = Column(String, nullable=True)               # e.g. k8s-prod-us-east-1 / payment-service
     ai_remediation_commands = Column(Text, nullable=True)            # Exact CLI commands (kubectl, terraform, docker, etc.)
     ai_runbook = Column(Text, nullable=True)                         # SRE post-mortem runbook & rollback checklist
+
+    # Upload & provenance fields
+    source = Column(String, default="manual", nullable=True)         # "manual", "file_upload", "api"
+    uploaded_by = Column(String, nullable=True, index=True)          # Username/user who uploaded log
+    original_filename = Column(String, nullable=True)                # Original name of uploaded log file
+    redaction_summary = Column(Text, nullable=True)                  # JSON string of redaction statistics
+
+    # Tenant future-proofing
+    company_id = Column(String, nullable=True, index=True)
 
     # ML fields
     embedding = Column(Text, nullable=True)           # JSON-serialized vector
@@ -77,4 +87,23 @@ class IncidentHistory(Base):
         DateTime,
         default=datetime.utcnow,
         nullable=False
+    )
+
+
+class AuditLog(Base):
+    __tablename__ = "audit_logs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(String, nullable=True, index=True)             # Username or user identifier
+    action = Column(String, nullable=False, index=True)             # e.g., "file_uploaded", "file_rejected", "incident_created"
+    entity_type = Column(String, nullable=True, index=True)         # e.g., "incident", "file", "auth"
+    entity_id = Column(String, nullable=True, index=True)           # e.g., incident id or filename
+    metadata_json = Column(Text, nullable=True)                     # Serialized JSON object with event context
+    ip_address = Column(String, nullable=True)                      # Client IP address
+    company_id = Column(String, nullable=True, index=True)          # Future-proofing for multi-tenancy
+    timestamp = Column(
+        DateTime,
+        default=datetime.utcnow,
+        nullable=False,
+        index=True
     )

@@ -2,7 +2,7 @@ import json
 import logging
 import secrets
 import urllib.request
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from sqlalchemy.orm import Session
 
@@ -10,6 +10,7 @@ from app import models
 from app.auth import hash_password, verify_password, create_access_token, verify_token
 from app.database import SessionLocal
 from app.schemas.auth import UserCreate, TokenResponse, GoogleAuthRequest
+from app.services.audit_service import log_audit_event, get_client_ip
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +85,7 @@ def register(
 
 @router.post("/login", response_model=TokenResponse)
 def login(
+    request: Request,
     form_data: OAuth2PasswordRequestForm = Depends(),
     db: Session = Depends(get_db)
 ):
@@ -100,6 +102,14 @@ def login(
     )
 
     if not existing_user:
+        log_audit_event(
+            db=db,
+            action="login_failed",
+            user_id=identifier,
+            entity_type="auth",
+            metadata={"reason": "User not found"},
+            ip_address=get_client_ip(request)
+        )
         raise HTTPException(
             status_code=401,
             detail="Invalid username/email or password"
@@ -109,6 +119,14 @@ def login(
         form_data.password,
         existing_user.password_hash
     ):
+        log_audit_event(
+            db=db,
+            action="login_failed",
+            user_id=existing_user.username,
+            entity_type="auth",
+            metadata={"reason": "Invalid password"},
+            ip_address=get_client_ip(request)
+        )
         raise HTTPException(
             status_code=401,
             detail="Invalid username/email or password"
@@ -119,6 +137,17 @@ def login(
             "sub": existing_user.username,
             "role": existing_user.role
         }
+    )
+
+    log_audit_event(
+        db=db,
+        action="login_success",
+        user_id=existing_user.username,
+        entity_type="auth",
+        entity_id=str(existing_user.id),
+        metadata={"auth_method": "password", "role": existing_user.role},
+        ip_address=get_client_ip(request),
+        company_id=existing_user.company_id
     )
 
     return {
@@ -132,6 +161,7 @@ def login(
 
 @router.post("/google", response_model=TokenResponse)
 def google_auth(
+    request: Request,
     payload: GoogleAuthRequest,
     db: Session = Depends(get_db)
 ):
@@ -212,6 +242,17 @@ def google_auth(
         }
     )
 
+    log_audit_event(
+        db=db,
+        action="login_google_success",
+        user_id=user.username,
+        entity_type="auth",
+        entity_id=str(user.id),
+        metadata={"auth_method": "google", "email": user.email},
+        ip_address=get_client_ip(request),
+        company_id=user.company_id
+    )
+
     return {
         "access_token": access_token,
         "token_type": "bearer",
@@ -269,3 +310,22 @@ def change_email(
         "username": existing_user.username,
         "email": existing_user.email
     }
+
+
+
+@router.post("/logout")
+def logout(
+    request: Request,
+    token: str = Depends(oauth2_scheme),
+    db: Session = Depends(get_db)
+):
+    username = verify_token(token) or "unknown"
+    log_audit_event(
+        db=db,
+        action="logout",
+        user_id=username,
+        entity_type="auth",
+        metadata={"auth_event": "user_logout"},
+        ip_address=get_client_ip(request),
+    )
+    return {"message": "Logged out successfully"}

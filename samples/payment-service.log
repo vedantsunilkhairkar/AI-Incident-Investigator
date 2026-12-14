@@ -1,0 +1,12 @@
+2026-10-18 08:14:02.112 [payment-gateway] INFO Initializing transaction listener on port 8443
+2026-10-18 08:14:03.450 [payment-gateway] INFO Connected to database postgresql://pg_user:SuperSecretPassword123!@10.0.12.44:5432/checkout_db
+2026-10-18 08:14:15.890 [payment-gateway] WARN Database connection pool utilization at 85% (17/20 active)
+2026-10-18 08:14:22.014 [payment-gateway] ERROR ConnectionTimeoutError: Database pool exhausted after 30000ms
+Traceback (most recent call last):
+  File "/app/services/checkout.py", line 142, in process_payment
+    conn = db_pool.acquire(timeout=30)
+  File "/app/db/connection_pool.py", line 88, in acquire
+    raise ConnectionTimeoutError("Database pool exhausted: all 20 connections occupied by long-running transactions")
+ConnectionTimeoutError: Database pool exhausted
+2026-10-18 08:14:22.020 [payment-gateway] ERROR [HTTP 502] Upstream gateway timeout on POST /v1/charge
+2026-10-18 08:14:23.001 [payment-gateway] FATAL Unhandled rejection: terminating payment worker pod

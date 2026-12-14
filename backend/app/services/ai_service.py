@@ -117,7 +117,12 @@ def investigate_incident(
         similar_incidents=similar_incidents,
     )
 
-    candidate_models = ["gemini-3.5-flash-lite", "gemini-flash-lite-latest", "gemini-3.1-flash-lite", "gemini-3.5-flash"]
+    candidate_models = [
+        "gemini-flash-lite-latest",
+        "gemini-2.5-flash",
+        "gemini-3.1-flash-lite-preview",
+        "gemini-flash-latest",
+    ]
     last_err = None
 
     for model_name in candidate_models:
